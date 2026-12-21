@@ -1,0 +1,34 @@
+1. Map & Lobby (Waiting Place)
+​Create an enclosed Stadium Field with green turf, white pitch lines, corner flags, two goals with goal detection hitboxes (GoalSensorRed, GoalSensorBlue), invisible boundary walls so the ball stays in play, and stadium lights.
+​Create a Waiting Lobby elevated next to or above the stadium with a glass viewing floor so players can watch the match while waiting. Include a SpawnLocation, team join pads (or automatic team balancing), and a practice ball in the lobby.
+​2. Teams & Match Loop
+​Create two teams in Teams: Red and Blue.
+​Build a server-side Match Loop (ServerScriptService):
+​Intermission (15s): Players wait in the lobby while a countdown shows on screen.
+​Match Start: Automatically split players evenly into Red and Blue teams, teleport them to their side of the pitch, and spawn the soccer ball at center field.
+​Match Time (3:00): Track goals for Red and Blue. When a goal is scored, display a "GOAL!" banner with the scorer's name, play a cheer/whistle sound, pause for 3 seconds, and reset players and the ball to kickoff.
+​Match End: Announce the winning team (or Draw), award +1 Win and +50 Coins to the winners' leaderstats, wait 5 seconds, and teleport everyone back to the lobby.
+​3. Physics Ball & Ragdoll Mechanics
+​Create a responsive Soccer Ball with a custom kick system (using ApplyImpulse or AssemblyLinearVelocity) so it bounces and rolls smoothly without lagging.
+​Ragdoll System: Add a reusable ragdoll module (BallSocketConstraint joints). Players temporarily ragdoll for 1.5–2 seconds when hit by a high-power shot, when slide-tackled by an opponent, or when they dive. Ensure they smoothly recover and stand back up automatically.
+​4. AI Goalkeepers
+​Place one AI Goalkeeper NPC (wearing a distinct jersey/gloves) in front of each goal (Red GK and Blue GK).
+​Script each AI GK to:
+​Patrol side-to-side along the goal line tracking the ball's Z/X position.
+​Automatically dive or lunge toward the ball when it comes close to the penalty box, knocking it away back toward midfield.
+​Temporarily ragdoll briefly when diving so it feels funny and matches the game's style, then stand back up.
+​5. Controls (PC + Mobile Buttons)
+​PC Controls: Left Click or E to Kick/Shoot (hold briefly to charge power), Q or Shift to Sprint, F to Slide Tackle / Dive.
+​Mobile Touch Controls (ScreenGui): Create clean, rounded, easy-to-tap on-screen buttons on the bottom-right corner that automatically show on mobile devices (using UserInputService.TouchEnabled):
+​KICK (shoot/pass the ball forward)
+​TACKLE / DIVE (lunges forward to steal the ball or ragdoll opponents)
+​SPRINT (toggle or hold for speed boost, using a stamina bar)
+​Connect both PC keys and Mobile buttons to the exact same RemoteEvent actions so everything works smoothly for all players.
+​6. Complete UI & Extra Polish
+​Top Scoreboard HUD: Compact bar showing RED [0] - [0] BLUE, match timer (02:45), and current state (INTERMISSION / MATCH / GOAL!).
+​Bottom Bars: Stamina bar and Kick Power charge bar.
+​Lobby UI: A small "Spectate" toggle button and a "Team Switch" button (if teams are uneven).
+​Leaderstats: Track Goals, Wins, and Coins.
+​Basic Audio: Placeholder sound effects for ball kicks, goal cheers, and match whistle.
+​Keep all scripts cleanly organized in ServerScriptService, StarterPlayerScripts, ReplicatedStorage, and StarterGuid
+end
