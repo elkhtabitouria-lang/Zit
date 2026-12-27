@@ -1,0 +1,704 @@
+import asyncio
+import datetime
+import os
+import random
+import time
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+# ==========================================
+# PASTE YOUR TOKEN HERE (OR SET DISCORD_TOKEN ENV VAR ON WISPBYTE)
+# ==========================================
+TOKEN = os.getenv("MTU0MjU0NTgxNzkyMTkxNjk4OA.G1v9vv._e-aAKAO9XsjtnBmJhmtSJo3UuzAFJxww_zB00", "MTU0MjU0NTgxNzkyMTkxNjk4OA.G1v9vv._e-aAKAO9XsjtnBmJhmtSJo3UuzAFJxww_zB00")
+WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0"))  # Optional
+
+intents = discord.Intents.default()
+intents.members = True
+intents.invites = True
+intents.message_content = True
+
+
+async def safe_reply(
+    interaction: discord.Interaction,
+    content: str | None = None,
+    *,
+    embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
+    ephemeral: bool = False,
+):
+    if not interaction.response.is_done():
+        await interaction.response.send_message(content=content, embed=embed, view=view, ephemeral=ephemeral)
+    else:
+        await interaction.followup.send(content=content, embed=embed, view=view, ephemeral=ephemeral)
+
+
+# ==========================================
+# INTERACTIVE UI VIEWS (BUTTONS)
+# ==========================================
+class TicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.green, custom_id="open_ticket_btn", emoji="🎫")
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild:
+            return
+        name = f"ticket-{interaction.user.name.lower()}"[:90]
+        existing = discord.utils.get(guild.text_channels, name=name)
+        if existing:
+            await safe_reply(interaction, f"You already have a ticket open: {existing.mention}", ephemeral=True)
+            return
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
+        }
+        try:
+            channel = await guild.create_text_channel(name=name, overwrites=overwrites)
+            embed = discord.Embed(
+                title="Support Ticket",
+                description=f"Hey {interaction.user.mention}! Staff will be with you shortly.\nClick **Close Ticket** when done.",
+                color=discord.Color.green(),
+            )
+            await channel.send(embed=embed, view=CloseTicketView())
+            await safe_reply(interaction, f"Ticket created: {channel.mention}", ephemeral=True)
+        except discord.Forbidden:
+            await safe_reply(interaction, "I need **Manage Channels** permission to open tickets.", ephemeral=True)
+
+
+class CloseTicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.red, custom_id="close_ticket_btn", emoji="🔒")
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await safe_reply(interaction, "Closing ticket in 3 seconds...")
+        await asyncio.sleep(3)
+        try:
+            await interaction.channel.delete(reason=f"Ticket closed by {interaction.user}")
+        except discord.Forbidden:
+            pass
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.entries: set[int] = set()
+
+    @discord.ui.button(label="Join Giveaway (0)", style=discord.ButtonStyle.blurple, emoji="🎉")
+    async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid in self.entries:
+            self.entries.remove(uid)
+            msg = "You left the giveaway."
+        else:
+            self.entries.add(uid)
+            msg = "You entered the giveaway! Good luck!"
+        button.label = f"Join Giveaway ({len(self.entries)})"
+        await interaction.response.edit_message(view=self)
+        await interaction.followup.send(msg, ephemeral=True)
+
+
+class RPSView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=30)
+        self.author_id = author_id
+
+    async def play(self, interaction: discord.Interaction, user_choice: str):
+        if interaction.user.id != self.author_id:
+            await safe_reply(interaction, "Start your own game with `/rps`!", ephemeral=True)
+            return
+        bot_choice = random.choice(["Rock", "Paper", "Scissors"])
+        wins = {("Rock", "Scissors"), ("Paper", "Rock"), ("Scissors", "Paper")}
+        if user_choice == bot_choice:
+            result = "It's a **Tie**!"
+        elif (user_choice, bot_choice) in wins:
+            result = "You **Win**! 🎉"
+        else:
+            result = "I **Win**! 😎"
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(
+            content=f"You chose **{user_choice}** | I chose **{bot_choice}** — {result}",
+            view=self,
+        )
+
+    @discord.ui.button(label="Rock", style=discord.ButtonStyle.secondary, emoji="🪨")
+    async def rock(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.play(interaction, "Rock")
+
+    @discord.ui.button(label="Paper", style=discord.ButtonStyle.secondary, emoji="📄")
+    async def paper(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.play(interaction, "Paper")
+
+    @discord.ui.button(label="Scissors", style=discord.ButtonStyle.secondary, emoji="✂️")
+    async def scissors(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.play(interaction, "Scissors")
+
+
+# ==========================================
+# BOT CLASS & IN-MEMORY DATA
+# ==========================================
+class AllInOneBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents)
+        self.invite_cache: dict[int, dict[str, int]] = {}
+        self.xp_data: dict[int, dict[str, float]] = {}
+        self.coins: dict[int, int] = {}
+        self.cooldowns: dict[str, dict[int, float]] = {"daily": {}, "work": {}, "beg": {}}
+        self.warnings: dict[int, dict[int, list[str]]] = {}
+        self.afk_users: dict[int, str] = {}
+
+    async def setup_hook(self):
+        self.add_view(TicketView())
+        self.add_view(CloseTicketView())
+        await self.tree.sync()
+
+    async def cache_guild_invites(self, guild: discord.Guild):
+        try:
+            invites = await guild.invites()
+            self.invite_cache[guild.id] = {inv.code: (inv.uses or 0) for inv in invites}
+        except discord.Forbidden:
+            self.invite_cache[guild.id] = {}
+
+
+bot = AllInOneBot()
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.MissingPermissions):
+        await safe_reply(interaction, "You don't have permission for that.", ephemeral=True)
+        return
+    if isinstance(error, app_commands.CommandInvokeError):
+        original = error.original
+        if isinstance(original, discord.Forbidden):
+            await safe_reply(
+                interaction,
+                f"Missing Access/Permissions (403): Check my role position and permissions.",
+                ephemeral=True,
+            )
+            return
+    await safe_reply(interaction, f"Error: `{type(error).__name__}`", ephemeral=True)
+
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    await bot.change_presence(activity=discord.Game(name="All-in-One | /help_bot"))
+    for guild in bot.guilds:
+        await bot.cache_guild_invites(guild)
+
+
+@bot.event
+async def on_invite_create(invite: discord.Invite):
+    if invite.guild:
+        bot.invite_cache.setdefault(invite.guild.id, {})[invite.code] = invite.uses or 0
+
+
+@bot.event
+async def on_guild_member_add(member: discord.Member):
+    guild = member.guild
+    inviter_text = "Unknown invite"
+    try:
+        old_uses = bot.invite_cache.get(guild.id, {})
+        fresh_invites = await guild.invites()
+        used = next((i for i in fresh_invites if (i.uses or 0) > old_uses.get(i.code, 0)), None)
+        bot.invite_cache[guild.id] = {inv.code: (inv.uses or 0) for inv in fresh_invites}
+        if used and used.inviter:
+            inviter_text = f"Invited by **{used.inviter}** (`{used.code}`)"
+    except discord.Forbidden:
+        inviter_text = "Need Manage Server perm to track invites"
+
+    channel = guild.get_channel(WELCOME_CHANNEL_ID) if WELCOME_CHANNEL_ID else None
+    if isinstance(channel, discord.TextChannel):
+        embed = discord.Embed(
+            title=f"Welcome to {guild.name}!",
+            description=f"{member.mention} joined!\n{inviter_text}\nMember **#{guild.member_count}**",
+            color=discord.Color.green(),
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        try:
+            await channel.send(embed=embed)
+        except discord.Forbidden:
+            pass
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+
+    if message.author.id in bot.afk_users:
+        bot.afk_users.pop(message.author.id, None)
+        try:
+            await message.channel.send(f"Welcome back {message.author.mention}, AFK removed.")
+        except discord.Forbidden:
+            pass
+
+    for m in message.mentions:
+        if m.id in bot.afk_users:
+            try:
+                await message.channel.send(f"**{m.display_name}** is AFK: {bot.afk_users[m.id]}")
+            except discord.Forbidden:
+                pass
+
+    uid = message.author.id
+    now = time.time()
+    entry = bot.xp_data.setdefault(uid, {"xp": 0, "level": 1, "last_xp": 0.0})
+    if now - entry["last_xp"] >= 15:
+        entry["last_xp"] = now
+        entry["xp"] += random.randint(10, 20)
+        needed = int(entry["level"] * 100)
+        if entry["xp"] >= needed:
+            entry["level"] += 1
+            entry["xp"] -= needed
+            bot.coins[uid] = bot.coins.get(uid, 0) + 100
+            try:
+                await message.channel.send(
+                    embed=discord.Embed(
+                        description=f"GG {message.author.mention}! Reached **Level {int(entry['level'])}** (+100 coins)!",
+                        color=discord.Color.gold(),
+                    )
+                )
+            except discord.Forbidden:
+                pass
+
+    await bot.process_commands(message)
+
+
+# ==========================================
+# HELP & UTILITY
+# ==========================================
+@bot.tree.command(name="help_bot", description="Show all commands in this bot")
+async def help_bot(interaction: discord.Interaction):
+    embed = discord.Embed(title=f"{bot.user.name} — All Commands", color=discord.Color.blurple())
+    embed.add_field(
+        name="Moderation",
+        value="/kick /ban /unban /timeout /untimeout /warn /warnings /clearwarnings /clear /lock /unlock /slowmode /nick",
+        inline=False,
+    )
+    embed.add_field(
+        name="Economy & Leveling",
+        value="/balance /daily /work /beg /coinbet /pay /rank /leaderboard",
+        inline=False,
+    )
+    embed.add_field(
+        name="Server & Support Tools",
+        value="/embed /announce /giveaway /ticket_panel /poll /afk /serverinfo /userinfo /avatar /roleinfo /invites /ping",
+        inline=False,
+    )
+    embed.add_field(
+        name="Fun & Games",
+        value="/rps /8ball /coinflip /dice /ship /choose /math /roast",
+        inline=False,
+    )
+    await safe_reply(interaction, embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="ping", description="Check bot latency")
+async def ping_cmd(interaction: discord.Interaction):
+    await safe_reply(interaction, f"Pong! **{round(bot.latency * 1000)}ms**")
+
+
+@bot.tree.command(name="embed", description="Send a custom rich embed")
+@app_commands.default_permissions(manage_messages=True)
+async def embed_cmd(interaction: discord.Interaction, title: str, description: str, color: str = "#5865F2", channel: discord.TextChannel | None = None):
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await safe_reply(interaction, "Select a text channel.", ephemeral=True)
+        return
+    try:
+        c = discord.Color(int(color.lstrip("#"), 16))
+    except ValueError:
+        c = discord.Color.blurple()
+    embed = discord.Embed(title=title, description=description.replace("\\n", "\n"), color=c)
+    embed.set_footer(text=f"Sent by {interaction.user}")
+    await target.send(embed=embed)
+    await safe_reply(interaction, f"Embed sent in {target.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="announce", description="Post an announcement")
+@app_commands.default_permissions(manage_guild=True)
+async def announce_cmd(interaction: discord.Interaction, channel: discord.TextChannel, message: str):
+    embed = discord.Embed(title="📢 Announcement", description=message, color=discord.Color.red())
+    embed.timestamp = discord.utils.utcnow()
+    await channel.send(embed=embed)
+    await safe_reply(interaction, f"Announced in {channel.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="ticket_panel", description="Create a support ticket button panel")
+@app_commands.default_permissions(manage_channels=True)
+async def ticket_panel_cmd(interaction: discord.Interaction, title: str = "Support Tickets", description: str = "Click the button below to open a private ticket."):
+    embed = discord.Embed(title=title, description=description, color=discord.Color.green())
+    await interaction.channel.send(embed=embed, view=TicketView())
+    await safe_reply(interaction, "Ticket panel created!", ephemeral=True)
+
+
+@bot.tree.command(name="giveaway", description="Start an interactive giveaway")
+@app_commands.default_permissions(manage_guild=True)
+async def giveaway_cmd(interaction: discord.Interaction, prize: str, minutes: int = 1):
+    duration = max(1, min(1440, minutes))
+    end_ts = int(time.time()) + duration * 60
+    view = GiveawayView()
+    embed = discord.Embed(
+        title=f"🎉 GIVEAWAY: {prize}",
+        description=f"Click **Join Giveaway** below to enter!\nEnds <t:{end_ts}:R>\nHosted by {interaction.user.mention}",
+        color=discord.Color.gold(),
+    )
+    await interaction.response.send_message(embed=embed, view=view)
+    msg = await interaction.original_response()
+    await asyncio.sleep(duration * 60)
+    if view.entries:
+        winner_id = random.choice(list(view.entries))
+        await msg.reply(f"🎉 Congratulations <@{winner_id}>! You won **{prize}**!")
+    else:
+        await msg.reply(f"Giveaway for **{prize}** ended with no entries.")
+
+
+@bot.tree.command(name="poll", description="Create a quick yes/no poll")
+async def poll_cmd(interaction: discord.Interaction, question: str):
+    embed = discord.Embed(title="📊 Poll", description=question, color=discord.Color.orange())
+    await interaction.response.send_message(embed=embed)
+    msg = await interaction.original_response()
+    try:
+        await msg.add_reaction("👍")
+        await msg.add_reaction("👎")
+    except discord.Forbidden:
+        pass
+
+
+@bot.tree.command(name="afk", description="Set your AFK status")
+async def afk_cmd(interaction: discord.Interaction, reason: str = "AFK"):
+    bot.afk_users[interaction.user.id] = reason
+    await safe_reply(interaction, f"You are now AFK: **{reason}**")
+
+
+# ==========================================
+# MODERATION
+# ==========================================
+@bot.tree.command(name="kick", description="Kick a member")
+@app_commands.default_permissions(kick_members=True)
+async def kick_cmd(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason"):
+    await member.kick(reason=reason)
+    await safe_reply(interaction, f"Kicked **{member}** ({reason}).")
+
+
+@bot.tree.command(name="ban", description="Ban a member")
+@app_commands.default_permissions(ban_members=True)
+async def ban_cmd(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason"):
+    await member.ban(reason=reason)
+    await safe_reply(interaction, f"Banned **{member}** ({reason}).")
+
+
+@bot.tree.command(name="unban", description="Unban a user by ID")
+@app_commands.default_permissions(ban_members=True)
+async def unban_cmd(interaction: discord.Interaction, user_id: str):
+    user = await bot.fetch_user(int(user_id))
+    await interaction.guild.unban(user)
+    await safe_reply(interaction, f"Unbanned **{user}**.")
+
+
+@bot.tree.command(name="timeout", description="Timeout a member in minutes")
+@app_commands.default_permissions(moderate_members=True)
+async def timeout_cmd(interaction: discord.Interaction, member: discord.Member, minutes: int):
+    until = discord.utils.utcnow() + datetime.timedelta(minutes=max(1, minutes))
+    await member.timeout(until)
+    await safe_reply(interaction, f"Timed out **{member}** for **{minutes}m**.")
+
+
+@bot.tree.command(name="untimeout", description="Remove timeout from a member")
+@app_commands.default_permissions(moderate_members=True)
+async def untimeout_cmd(interaction: discord.Interaction, member: discord.Member):
+    await member.timeout(None)
+    await safe_reply(interaction, f"Removed timeout from **{member}**.")
+
+
+@bot.tree.command(name="warn", description="Warn a member")
+@app_commands.default_permissions(moderate_members=True)
+async def warn_cmd(interaction: discord.Interaction, member: discord.Member, reason: str):
+    gid = interaction.guild_id or 0
+    warns = bot.warnings.setdefault(gid, {}).setdefault(member.id, [])
+    warns.append(reason)
+    await safe_reply(interaction, f"Warned **{member}** (#{len(warns)}): {reason}")
+
+
+@bot.tree.command(name="warnings", description="View a member's warnings")
+async def warnings_cmd(interaction: discord.Interaction, member: discord.Member):
+    gid = interaction.guild_id or 0
+    warns = bot.warnings.get(gid, {}).get(member.id, [])
+    if not warns:
+        await safe_reply(interaction, f"**{member}** has no warnings.")
+        return
+    await safe_reply(interaction, f"**Warnings for {member}:**\n" + "\n".join(f"{i+1}. {w}" for i, w in enumerate(warns)))
+
+
+@bot.tree.command(name="clearwarnings", description="Clear a member's warnings")
+@app_commands.default_permissions(moderate_members=True)
+async def clearwarnings_cmd(interaction: discord.Interaction, member: discord.Member):
+    gid = interaction.guild_id or 0
+    bot.warnings.get(gid, {}).pop(member.id, None)
+    await safe_reply(interaction, f"Cleared warnings for **{member}**.")
+
+
+@bot.tree.command(name="clear", description="Purge messages (1-100)")
+@app_commands.default_permissions(manage_messages=True)
+async def clear_cmd(interaction: discord.Interaction, amount: int):
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await safe_reply(interaction, "Use in a text channel.", ephemeral=True)
+        return
+    deleted = await interaction.channel.purge(limit=max(1, min(100, amount)))
+    await safe_reply(interaction, f"Deleted **{len(deleted)}** messages.", ephemeral=True)
+
+
+@bot.tree.command(name="lock", description="Lock current channel")
+@app_commands.default_permissions(manage_channels=True)
+async def lock_cmd(interaction: discord.Interaction):
+    role = interaction.guild.default_role
+    ow = interaction.channel.overwrites_for(role)
+    ow.send_messages = False
+    await interaction.channel.set_permissions(role, overwrite=ow)
+    await safe_reply(interaction, "🔒 Channel locked.")
+
+
+@bot.tree.command(name="unlock", description="Unlock current channel")
+@app_commands.default_permissions(manage_channels=True)
+async def unlock_cmd(interaction: discord.Interaction):
+    role = interaction.guild.default_role
+    ow = interaction.channel.overwrites_for(role)
+    ow.send_messages = None
+    await interaction.channel.set_permissions(role, overwrite=ow)
+    await safe_reply(interaction, "🔓 Channel unlocked.")
+
+
+@bot.tree.command(name="slowmode", description="Set slowmode in seconds")
+@app_commands.default_permissions(manage_channels=True)
+async def slowmode_cmd(interaction: discord.Interaction, seconds: int):
+    delay = max(0, min(21600, seconds))
+    await interaction.channel.edit(slowmode_delay=delay)
+    await safe_reply(interaction, f"Slowmode set to **{delay}s**.")
+
+
+@bot.tree.command(name="nick", description="Change a member's nickname")
+@app_commands.default_permissions(manage_nicknames=True)
+async def nick_cmd(interaction: discord.Interaction, member: discord.Member, nickname: str):
+    await member.edit(nick=nickname)
+    await safe_reply(interaction, f"Changed **{member.name}**'s nickname to **{nickname}**.")
+
+
+# ==========================================
+# ECONOMY & LEVELING
+# ==========================================
+@bot.tree.command(name="balance", description="Check coin balance")
+async def balance_cmd(interaction: discord.Interaction, member: discord.Member | None = None):
+    m = member or interaction.user
+    bal = bot.coins.get(m.id, 0)
+    await safe_reply(interaction, embed=discord.Embed(title=f"{m.display_name}'s Balance", description=f"🪙 **{bal:,} coins**", color=discord.Color.gold()))
+
+
+@bot.tree.command(name="daily", description="Claim your daily coins")
+async def daily_cmd(interaction: discord.Interaction):
+    uid, now = interaction.user.id, time.time()
+    last = bot.cooldowns["daily"].get(uid, 0)
+    if now - last < 86400:
+        rem = int(86400 - (now - last)) // 3600
+        await safe_reply(interaction, f"Already claimed! Come back in **{rem}h**.", ephemeral=True)
+        return
+    reward = random.randint(250, 500)
+    bot.coins[uid] = bot.coins.get(uid, 0) + reward
+    bot.cooldowns["daily"][uid] = now
+    await safe_reply(interaction, f"Claimed your daily **{reward} coins**! 🪙")
+
+
+@bot.tree.command(name="work", description="Work for coins (1m cooldown)")
+async def work_cmd(interaction: discord.Interaction):
+    uid, now = interaction.user.id, time.time()
+    if now - bot.cooldowns["work"].get(uid, 0) < 60:
+        await safe_reply(interaction, "Wait a minute before working again.", ephemeral=True)
+        return
+    earned = random.randint(50, 150)
+    jobs = ["coded a Discord bot", "streamed on Twitch", "won a chess match", "fixed a server bug", "carried the squad"]
+    bot.coins[uid] = bot.coins.get(uid, 0) + earned
+    bot.cooldowns["work"][uid] = now
+    await safe_reply(interaction, f"You {random.choice(jobs)} and earned **{earned} coins**!")
+
+
+@bot.tree.command(name="beg", description="Beg for coins (30s cooldown)")
+async def beg_cmd(interaction: discord.Interaction):
+    uid, now = interaction.user.id, time.time()
+    if now - bot.cooldowns["beg"].get(uid, 0) < 30:
+        await safe_reply(interaction, "Chill! Wait 30 seconds.", ephemeral=True)
+        return
+    bot.cooldowns["beg"][uid] = now
+    if random.random() < 0.7:
+        earned = random.randint(10, 60)
+        bot.coins[uid] = bot.coins.get(uid, 0) + earned
+        await safe_reply(interaction, f"Someone dropped **{earned} coins** for you.")
+    else:
+        await safe_reply(interaction, "Nobody gave you anything. L.")
+
+
+@bot.tree.command(name="coinbet", description="Bet coins on a 50/50 flip")
+async def coinbet_cmd(interaction: discord.Interaction, amount: int):
+    uid = interaction.user.id
+    bal = bot.coins.get(uid, 0)
+    if amount <= 0 or amount > bal:
+        await safe_reply(interaction, f"Invalid bet. You have **{bal} coins**.", ephemeral=True)
+        return
+    if random.choice([True, False]):
+        bot.coins[uid] += amount
+        await safe_reply(interaction, f"🎉 You **won** +{amount} coins! New balance: **{bot.coins[uid]}**")
+    else:
+        bot.coins[uid] -= amount
+        await safe_reply(interaction, f"💀 You **lost** -{amount} coins. New balance: **{bot.coins[uid]}**")
+
+
+@bot.tree.command(name="pay", description="Send coins to another member")
+async def pay_cmd(interaction: discord.Interaction, member: discord.Member, amount: int):
+    uid = interaction.user.id
+    if amount <= 0 or amount > bot.coins.get(uid, 0) or member.id == uid:
+        await safe_reply(interaction, "Invalid transfer.", ephemeral=True)
+        return
+    bot.coins[uid] -= amount
+    bot.coins[member.id] = bot.coins.get(member.id, 0) + amount
+    await safe_reply(interaction, f"Sent **{amount} coins** to {member.mention}!")
+
+
+@bot.tree.command(name="rank", description="Check XP and level")
+async def rank_cmd(interaction: discord.Interaction, member: discord.Member | None = None):
+    m = member or interaction.user
+    e = bot.xp_data.get(m.id, {"xp": 0, "level": 1})
+    lvl = int(e["level"])
+    await safe_reply(interaction, f"**{m.display_name}** — Level **{lvl}** ({int(e['xp'])}/{lvl * 100} XP)")
+
+
+@bot.tree.command(name="leaderboard", description="Top 10 by level")
+async def leaderboard_cmd(interaction: discord.Interaction):
+    ranked = sorted(bot.xp_data.items(), key=lambda x: (x[1]["level"], x[1]["xp"]), reverse=True)[:10]
+    if not ranked:
+        await safe_reply(interaction, "No XP recorded yet.")
+        return
+    lines = [f"{i}. <@{uid}> — Lv.{int(d['level'])} ({int(d['xp'])} XP)" for i, (uid, d) in enumerate(ranked, 1)]
+    await safe_reply(interaction, embed=discord.Embed(title="🏆 XP Leaderboard", description="\n".join(lines), color=discord.Color.gold()))
+
+
+# ==========================================
+# INFO & TRACKING
+# ==========================================
+@bot.tree.command(name="serverinfo", description="Show server stats")
+async def serverinfo_cmd(interaction: discord.Interaction):
+    g = interaction.guild
+    embed = discord.Embed(title=g.name, color=discord.Color.teal())
+    if g.icon:
+        embed.set_thumbnail(url=g.icon.url)
+    embed.add_field(name="Members", value=str(g.member_count))
+    embed.add_field(name="Owner", value=f"<@{g.owner_id}>")
+    embed.add_field(name="Boosts", value=str(g.premium_subscription_count))
+    await safe_reply(interaction, embed=embed)
+
+
+@bot.tree.command(name="userinfo", description="Show user info")
+async def userinfo_cmd(interaction: discord.Interaction, member: discord.Member | None = None):
+    m = member or interaction.user
+    embed = discord.Embed(title=str(m), color=discord.Color.teal())
+    embed.set_thumbnail(url=m.display_avatar.url)
+    embed.add_field(name="ID", value=str(m.id))
+    embed.add_field(name="Joined", value=discord.utils.format_dt(m.joined_at, style="R") if m.joined_at else "N/A")
+    await safe_reply(interaction, embed=embed)
+
+
+@bot.tree.command(name="avatar", description="Get a user's avatar")
+async def avatar_cmd(interaction: discord.Interaction, member: discord.Member | None = None):
+    m = member or interaction.user
+    embed = discord.Embed(title=f"{m.display_name}'s Avatar", color=discord.Color.blurple())
+    embed.set_image(url=m.display_avatar.url)
+    await safe_reply(interaction, embed=embed)
+
+
+@bot.tree.command(name="roleinfo", description="Show role info")
+async def roleinfo_cmd(interaction: discord.Interaction, role: discord.Role):
+    embed = discord.Embed(title=role.name, color=role.color)
+    embed.add_field(name="ID", value=str(role.id))
+    embed.add_field(name="Members", value=str(len(role.members)))
+    embed.add_field(name="Mentionable", value=str(role.mentionable))
+    await safe_reply(interaction, embed=embed)
+
+
+@bot.tree.command(name="invites", description="Check invite uses for a member")
+async def invites_cmd(interaction: discord.Interaction, member: discord.Member | None = None):
+    m = member or interaction.user
+    invites = await interaction.guild.invites()
+    total = sum(i.uses or 0 for i in invites if i.inviter and i.inviter.id == m.id)
+    await safe_reply(interaction, f"**{m}** has **{total}** total invite uses.")
+
+
+# ==========================================
+# FUN & GAMES
+# ==========================================
+@bot.tree.command(name="rps", description="Play Rock Paper Scissors with buttons")
+async def rps_cmd(interaction: discord.Interaction):
+    await safe_reply(interaction, "Pick your move:", view=RPSView(interaction.user.id))
+
+
+@bot.tree.command(name="8ball", description="Ask the magic 8-ball")
+async def eight_ball_cmd(interaction: discord.Interaction, question: str):
+    answers = ["Yes.", "No.", "Definitely.", "Ask later.", "Doubtful.", "100%.", "No way.", "Count on it."]
+    await safe_reply(interaction, f"**Q:** {question}\n**A:** {random.choice(answers)}")
+
+
+@bot.tree.command(name="coinflip", description="Flip a coin")
+async def coinflip_cmd(interaction: discord.Interaction):
+    await safe_reply(interaction, f"🪙 **{random.choice(['Heads', 'Tails'])}**")
+
+
+@bot.tree.command(name="dice", description="Roll a dice")
+async def dice_cmd(interaction: discord.Interaction, sides: int = 6):
+    s = max(2, min(1000, sides))
+    await safe_reply(interaction, f"🎲 Rolled **{random.randint(1, s)}** (d{s}).")
+
+
+@bot.tree.command(name="ship", description="Compatibility score between two users")
+async def ship_cmd(interaction: discord.Interaction, first: discord.Member, second: discord.Member):
+    score = (first.id + second.id) % 101
+    await safe_reply(interaction, f"**{first.display_name}** + **{second.display_name}** = **{score}%** ❤️")
+
+
+@bot.tree.command(name="choose", description="Pick one option from a comma-separated list")
+async def choose_cmd(interaction: discord.Interaction, options: str):
+    items = [x.strip() for x in options.split(",") if x.strip()]
+    if len(items) < 2:
+        await safe_reply(interaction, "Give at least 2 options separated by commas.", ephemeral=True)
+        return
+    await safe_reply(interaction, f"I pick: **{random.choice(items)}**")
+
+
+@bot.tree.command(name="roast", description="Send a playful roast")
+async def roast_cmd(interaction: discord.Interaction, member: discord.Member):
+    roasts = [
+        f"{member.mention}, you're the reason the gene pool needs a lifeguard.",
+        f"{member.mention} brings everyone so much joy... when they leave the VC.",
+        f"I'd agree with {member.mention}, but then we'd both be wrong.",
+        f"{member.mention} has the aim of a stormtrooper in ranked.",
+    ]
+    await safe_reply(interaction, random.choice(roasts))
+
+
+@bot.tree.command(name="math", description="Evaluate a basic math expression")
+async def math_cmd(interaction: discord.Interaction, expression: str):
+    allowed = set("0123456789+-*/().% ")
+    if not expression or not set(expression) <= allowed:
+        await safe_reply(interaction, "Only basic math characters are allowed.", ephemeral=True)
+        return
+    try:
+        result = eval(expression, {"__builtins__": {}})
+        await safe_reply(interaction, f"`{expression}` = **{result}**")
+    except Exception:
+        await safe_reply(interaction, "Invalid expression.", ephemeral=True)
+
+
+if __name__ == "__main__":
+    if TOKEN == "PASTE_YOUR_BOT_TOKEN_HERE":
+        raise RuntimeError("Set DISCORD_TOKEN or paste your bot token into TOKEN before running.")
+    bot.run(TOKEN)
